@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jogging"
+version = "2026.12.2.107"
+description = "A compact onscreen keyboard for composing and copying text."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["docopt>=0.6.2"]
+
+[tool.setuptools]
+py-modules = []
+script-files = ["jogging"]
+
+[tool.setuptools.data-files]
+"share/jogging" = ["keyboard.svg"]

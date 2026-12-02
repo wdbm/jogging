@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""
+################################################################################
+#                                                                              #
+# jogging                                                                      #
+#                                                                              #
+################################################################################
+#                                                                              #
+# LICENCE INFORMATION                                                          #
+#                                                                              #
+# This programme is a compose and copy onscreen virtual keyboard.              #
+#                                                                              #
+# copyright (C) 2026 Will Breaden Madden                                       #
+#                                                                              #
+# This software is released under the terms of the GNU General Public License  #
+# version 3 (GPLv3).                                                           #
+#                                                                              #
+# This programme is free software: one can redistribute it and/or modify it    #
+# under the terms of the GNU General Public License as published by the Free   #
+# Software Foundation, either version 3 of the Licence, or (at your option)    #
+# any later version.                                                           #
+#                                                                              #
+# This programme is distributed in the hope that it will be useful, but WITHOUT#
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or        #
+# FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for     #
+# more details.                                                                #
+#                                                                              #
+# For a copy of the GNU General Public Licence, see                            #
+# <http://www.gnu.org/licenses>.                                               #
+#                                                                              #
+################################################################################
+
+Usage:
+    jogging [--system-theme]
+    jogging --check-dependencies
+    jogging --desktop-entry <executable>
+    jogging (-h | --help)
+    jogging --version
+
+Options:
+    --system-theme        Use the desktop colours instead of the retro palette.
+    --check-dependencies  Check installed Python and GTK dependencies, then exit.
+    --desktop-entry       Print a desktop entry for an absolute executable path.
+    -h --help             Show this help text.
+    --version             Show the application version.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+import sys
+import uuid
+
+try:
+    from docopt import docopt
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, Gio, Gtk
+except (ImportError, ValueError) as error:
+    raise SystemExit(
+        f"Jogging dependencies are unavailable: {error}. "
+        "Install python3-docopt, python3-gi and gir1.2-gtk-4.0 "
+        "and run with /usr/bin/python3."
+    ) from error
+
+
+__VERSION__ = "2026-12-02T0107Z"
+APPLICATION_ID = "io.github.wdbm.jogging"
+DEFAULT_WIDTH = 1000
+DEFAULT_HEIGHT = 520
+
+BASE_CSS = """
+.jogging { font-family: monospace; }
+.jogging .content { padding: 10px; }
+.jogging .window-heading { padding: 8px 10px 0; }
+.jogging windowhandle.titlebar { padding: 0; }
+.jogging button { border-radius: 2px; padding: 5px 7px; }
+.jogging .keyboard button { padding: 3px 2px; min-width: 0; min-height: 24px; }
+.jogging .keyboard { font-size: 15px; }
+.jogging textview { font-size: 18px; padding: 10px; }
+.jogging .application-heading { font-size: 20px; font-weight: bold; letter-spacing: 2px; }
+.jogging .status { font-size: 11px; }
+"""
+RETRO_CSS = """
+.jogging { background: #0c0e0c; color: #e2e7a4; }
+.jogging windowhandle.titlebar {
+    background: #0c0e0c; color: #e2e7a4; border: none; box-shadow: none;
+}
+.jogging button {
+    background: #151a12; color: #e2e7a4; border: 1px solid #777e49;
+    box-shadow: none; text-shadow: none;
+}
+.jogging button:hover { background: #2b3320; border-color: #e2e7a4; }
+.jogging button:checked, .jogging button:active {
+    background: #d4db91; color: #0c0e0c; border-color: #f2f6c7;
+}
+.jogging button:focus-visible { outline: 2px solid #f2f6c7; outline-offset: -4px; }
+.jogging button:disabled { color: #81876d; border-color: #3d4532; }
+.jogging textview, .jogging textview text { background: #080b08; color: #edf1bb; }
+.jogging textview text selection { background: #d4db91; color: #080b08; }
+.jogging .editor { border: 1px solid #939b5c; }
+.jogging .status { color: #c3cb93; }
+"""
+
+# Function keys perform local actions because no external input is synthesised.
+FUNCTION_KEYS = (
+    ("1", "Copy", "copy"), ("2", "Undo", "undo"),
+    ("3", "Redo", "redo"), ("4", "All", "select_all"),
+    ("5", "Home", "home"), ("6", "End", "end"),
+    ("7", "UTC", "timestamp"), ("8", "uuid", "uuid_lower"),
+    ("9", "UUID", "uuid_upper"), ("0", "Tab", "tab"),
+    ("-", "Enter", "enter"), ("=", "Clear", "clear"),
+)
+
+
+def generate_identifier(uppercase: bool = False) -> str:
+    """
+    Return a UUID4T8 containing at least one letter, in the requested case.
+    """
+    while True:
+        identifier = str(uuid.uuid4())[:8]
+        if any(character.isalpha() for character in identifier):
+            return identifier.upper() if uppercase else identifier
+
+
+def generate_timestamp() -> str:
+    """
+    Return the current UTC timestamp with minute precision.
+    """
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%MZ")
+
+
+def character_for_key(base: str, shifted: str, shift: bool, caps: bool) -> str:
+    """
+    Resolve a key, applying Caps Lock only to letters and Shift to all keys.
+    """
+    if base.isalpha():
+        return base.upper() if shift != caps else base.lower()
+    return shifted if shift else base
+
+
+def desktop_entry(executable: str) -> str:
+    """
+    Render a desktop entry with both desktop-string and Exec escaping.
+    """
+    if not Path(executable).is_absolute() or any(
+        character in executable for character in "\n\r\t%"
+    ):
+        raise ValueError("The executable path must be absolute and contain no line breaks, tabs or percent signs.")
+    escaped = executable
+    for character in ("\\", '"', "`", "$"):
+        escaped = escaped.replace(character, "\\" + character)
+    escaped = escaped.replace("\\", "\\\\")
+    return (
+        "[Desktop Entry]\nType=Application\nName=Jogging\n"
+        "Comment=Compose and copy text with an onscreen keyboard\n"
+        f'Exec="{escaped}"\nIcon={APPLICATION_ID}\n'
+        "Terminal=false\nCategories=Utility;Accessibility;\n"
+        "Keywords=keyboard;text;clipboard;\nStartupNotify=true\n"
+    )
+
+
+class JoggingWindow(Gtk.ApplicationWindow):
+    def __init__(self, application: Gtk.Application) -> None:
+        super().__init__(application=application, title="Jogging")
+        self.set_default_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        self.set_icon_name(APPLICATION_ID)
+        self.add_css_class("jogging")
+        self.shift_enabled = False
+        self.caps_enabled = False
+        self.function_enabled = False
+        self.selection_enabled = False
+        self.character_buttons: list[tuple[Gtk.Button, str, str]] = []
+        self.shift_buttons: list[Gtk.ToggleButton] = []
+        self.action_buttons: dict[str, Gtk.Button] = {}
+        self.close_dialogue: Gtk.MessageDialog | None = None
+        self.connect("close-request", self.confirm_close)
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        content.add_css_class("content")
+        self.set_child(content)
+        heading = Gtk.Box(spacing=6)
+        heading.add_css_class("window-heading")
+        title = Gtk.Label(label="JOGGING", xalign=0, hexpand=True)
+        title.add_css_class("application-heading")
+        heading.append(title)
+        for label, action, tooltip in (
+            ("UUID4T8 a–f", "uuid_lower", "Insert lowercase UUID4T8 (Alt+L)"),
+            ("UUID4T8 A–F", "uuid_upper", "Insert uppercase UUID4T8 (Alt+U)"),
+            ("UTC timestamp", "timestamp", "Insert UTC timestamp: YYYY-MM-DDTHHMMZ (Alt+T)"),
+        ):
+            heading.append(self.make_button(label, action, tooltip))
+        window_controls = Gtk.WindowControls(
+            side=Gtk.PackType.END, decoration_layout=":minimize,maximize,close",
+            valign=Gtk.Align.CENTER,
+        )
+        heading.append(window_controls)
+        title_bar = Gtk.WindowHandle()
+        title_bar.set_child(heading)
+        self.set_titlebar(title_bar)
+
+        self.buffer = Gtk.TextBuffer(enable_undo=True)
+        self.editor = Gtk.TextView(buffer=self.buffer, monospace=True)
+        self.editor.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.editor.set_accepts_tab(True)
+        scroller = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+        scroller.set_min_content_height(90)
+        scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroller.add_css_class("editor")
+        scroller.set_child(self.editor)
+        content.append(scroller)
+
+        toolbar = Gtk.Box(spacing=5, homogeneous=True)
+        for label, action, tooltip in (
+            ("Copy", "copy", "Copy all displayed text (Ctrl+Shift+C)"),
+            ("Clear", "clear", "Clear text; Undo restores it (Ctrl+Shift+Delete)"),
+            ("Undo", "undo", "Undo the last edit (Ctrl+Z)"),
+            ("Redo", "redo", "Redo the last undone edit (Ctrl+Shift+Z)"),
+            ("Select all", "select_all", "Select all text (Ctrl+A)"),
+            ("Home", "home", "Move to the beginning of the text"),
+            ("End", "end", "Move to the end of the text"),
+            ("Delete", "delete", "Delete the selection or next character"),
+        ):
+            button = self.make_button(label, action, tooltip)
+            self.action_buttons[action] = button
+            toolbar.append(button)
+        content.append(toolbar)
+
+        self.keyboard = Gtk.Grid(column_homogeneous=True, row_homogeneous=True)
+        self.keyboard.set_column_spacing(3)
+        self.keyboard.set_row_spacing(3)
+        self.keyboard.set_vexpand(True)
+        self.keyboard.add_css_class("keyboard")
+        content.append(self.keyboard)
+        self.build_keyboard()
+        self.status = Gtk.Label(xalign=0)
+        self.status.add_css_class("status")
+        content.append(self.status)
+        self.feedback = Gtk.Label(label="Compose locally. Copy when ready.", xalign=0)
+        self.feedback.add_css_class("status")
+        content.append(self.feedback)
+        self.buffer.connect("changed", self.on_changed)
+        self.buffer.connect("notify::can-undo", self.update_actions)
+        self.buffer.connect("notify::can-redo", self.update_actions)
+        self.buffer.connect("mark-set", self.update_actions)
+        self.install_shortcuts()
+        self.update_keys()
+        self.update_actions()
+        self.editor.grab_focus()
+
+    def make_button(self, label: str, action: str, tooltip: str) -> Gtk.Button:
+        """
+        Create an action button which preserves the editor cursor on selection.
+        """
+        button = Gtk.Button(label=label, hexpand=True)
+        button.set_focus_on_click(False)
+        button.set_tooltip_text(tooltip)
+        button.connect("clicked", lambda _button: self.perform(action))
+        return button
+
+    def confirm_close(self, _window: Gtk.Window) -> bool:
+        """
+        Confirm discarding non-empty text because no session file is saved.
+        """
+        if self.buffer.get_char_count() == 0:
+            return False
+        if self.close_dialogue is not None:
+            self.close_dialogue.present()
+            return True
+        self.close_dialogue = Gtk.MessageDialog(
+            transient_for=self, modal=True, text="Close Jogging?",
+            secondary_text="Closing discards the composed text and undo history. "
+            "Clipboard contents may also be lost if no clipboard manager is running.",
+            message_type=Gtk.MessageType.QUESTION,
+        )
+        self.close_dialogue.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        self.close_dialogue.add_button("Close", Gtk.ResponseType.ACCEPT)
+        self.close_dialogue.set_default_response(Gtk.ResponseType.CANCEL)
+
+        def respond(dialogue: Gtk.MessageDialog, response: int) -> None:
+            dialogue.destroy()
+            self.close_dialogue = None
+            if response == Gtk.ResponseType.ACCEPT:
+                self.destroy()
+
+        self.close_dialogue.connect("response", respond)
+        self.close_dialogue.present()
+        return True
+
+    def make_toggle(self, label: str, mode: str) -> Gtk.ToggleButton:
+        """
+        Create a persistent modifier with an explicit visible lock state.
+        """
+        button = Gtk.ToggleButton(label=label, hexpand=True, vexpand=True)
+        button.set_focus_on_click(False)
+        button.set_tooltip_text(f"Toggle {label}; remains active until selected again")
+        button.connect("toggled", self.toggle_mode, mode)
+        if mode == "shift":
+            self.shift_buttons.append(button)
+        return button
+
+    def build_keyboard(self) -> None:
+        """
+        Assemble a compact QWERTY keyboard on a thirty-unit grid.
+        """
+        def characters(row: int, column: int, base: str, shifted: str) -> int:
+            for normal, alternate in zip(base, shifted, strict=True):
+                button = Gtk.Button(hexpand=True, vexpand=True)
+                button.set_focus_on_click(False)
+                button.connect("clicked", self.press_character, normal, alternate)
+                self.character_buttons.append((button, normal, alternate))
+                self.keyboard.attach(button, column, row, 2, 1)
+                column += 2
+            return column
+
+        def action(row: int, column: int, width: int, label: str, name: str) -> None:
+            self.keyboard.attach(self.make_button(label, name, label), column, row, width, 1)
+
+        characters(0, 0, "`1234567890-=", '~!@#$%^&*()_+')
+        action(0, 26, 4, "Backspace", "backspace")
+        action(1, 0, 3, "Tab", "tab")
+        characters(1, 3, "qwertyuiop[]", "QWERTYUIOP{}")
+        button = self.make_button("\\", "backslash", "Insert backslash; Shift inserts |")
+        self.character_buttons.append((button, "\\", "|"))
+        self.keyboard.attach(button, 27, 1, 3, 1)
+        self.caps_button = self.make_toggle("Caps", "caps")
+        self.keyboard.attach(self.caps_button, 0, 2, 4, 1)
+        characters(2, 4, "asdfghjkl;'", 'ASDFGHJKL:"')
+        action(2, 26, 4, "Enter", "enter")
+        self.keyboard.attach(self.make_toggle("Shift", "shift"), 0, 3, 5, 1)
+        characters(3, 5, "zxcvbnm,./", "ZXCVBNM<>?")
+        self.keyboard.attach(self.make_toggle("Shift", "shift"), 25, 3, 5, 1)
+        self.function_button = self.make_toggle("Fn", "function")
+        self.keyboard.attach(self.function_button, 0, 4, 3, 1)
+        self.selection_button = self.make_toggle("Select", "selection")
+        self.keyboard.attach(self.selection_button, 3, 4, 3, 1)
+        for column, symbol in zip((6, 8, 10, 12), "_€¥£", strict=True):
+            action(4, column, 2, symbol, symbol)
+        action(4, 14, 8, "Space", "space")
+        for column, label, name in (
+            (22, "←", "left"), (24, "↑", "up"),
+            (26, "↓", "down"), (28, "→", "right"),
+        ):
+            button = self.make_button(label, name, f"Move {name}; Select extends the selection")
+            self.keyboard.attach(button, column, 4, 2, 1)
+
+    def toggle_mode(self, button: Gtk.ToggleButton, mode: str) -> None:
+        """
+        Update a modifier and synchronise duplicated Shift controls.
+        """
+        setattr(self, f"{mode}_enabled", button.get_active())
+        for shift_button in self.shift_buttons:
+            if shift_button.get_active() != self.shift_enabled:
+                shift_button.set_active(self.shift_enabled)
+        self.update_keys()
+
+    def update_keys(self) -> None:
+        """
+        Display the character or local function that each key is to produce.
+        """
+        functions = {base: (index, label, action) for index, (base, label, action)
+                     in enumerate(FUNCTION_KEYS, start=1)}
+        for button, base, shifted in self.character_buttons:
+            if self.function_enabled and base in functions:
+                index, label, action = functions[base]
+                button.set_label(f"F{index}\n{label}")
+                button.set_tooltip_text(f"F{index}: {label} (local text action)")
+                button.set_sensitive(self.action_available(action))
+            else:
+                character = character_for_key(base, shifted, self.shift_enabled, self.caps_enabled)
+                button.set_label(character)
+                button.set_tooltip_text(f"Insert {character}")
+                button.set_sensitive(True)
+        for button, label, enabled in (
+            (self.caps_button, "Caps", self.caps_enabled),
+            (self.function_button, "Fn", self.function_enabled),
+            (self.selection_button, "Select", self.selection_enabled),
+            *((button, "Shift", self.shift_enabled) for button in self.shift_buttons),
+        ):
+            button.set_label(f"{label} {'on' if enabled else 'off'}")
+        self.status.set_text(
+            f"{self.buffer.get_char_count()} characters  |  "
+            f"Shift {'on' if self.shift_enabled else 'off'}  |  "
+            f"Caps {'on' if self.caps_enabled else 'off'}  |  "
+            f"Fn {'on: F1–F12 local actions' if self.function_enabled else 'off'}  |  "
+            f"Select {'on' if self.selection_enabled else 'off'}"
+        )
+
+    def press_character(self, _button: Gtk.Button, base: str, shifted: str) -> None:
+        """
+        Insert a resolved character or perform the selected function action.
+        """
+        if self.function_enabled:
+            for function_base, _label, action in FUNCTION_KEYS:
+                if base == function_base:
+                    self.perform(action)
+                    return
+        self.insert_text(character_for_key(base, shifted, self.shift_enabled, self.caps_enabled))
+
+    def insert_text(self, text: str) -> None:
+        """
+        Replace the selection or insert at the cursor as one undoable edit.
+        """
+        self.buffer.begin_user_action()
+        try:
+            self.buffer.delete_selection(True, True)
+            self.buffer.insert_at_cursor(text)
+        finally:
+            self.buffer.end_user_action()
+        self.editor.scroll_mark_onscreen(self.buffer.get_insert())
+
+    def text(self) -> str:
+        """
+        Return the complete composed text, including whitespace.
+        """
+        return self.buffer.get_text(*self.buffer.get_bounds(), True)
+
+    def action_available(self, action: str) -> bool:
+        """
+        Report whether a local editing action can currently be performed.
+        """
+        if action == "undo":
+            return self.buffer.get_can_undo()
+        if action == "redo":
+            return self.buffer.get_can_redo()
+        if action == "delete":
+            return self.buffer.get_has_selection() or not self.buffer.get_iter_at_mark(
+                self.buffer.get_insert()
+            ).is_end()
+        if action in {"copy", "clear", "select_all", "home", "end"}:
+            return self.buffer.get_char_count() > 0
+        return True
+
+    def perform(self, action: str) -> None:
+        """
+        Apply an action exclusively to the local buffer or clipboard.
+        """
+        if not self.action_available(action):
+            return
+        insertions: dict[str, Callable[[], str]] = {
+            "uuid_lower": generate_identifier,
+            "uuid_upper": lambda: generate_identifier(True),
+            "timestamp": generate_timestamp,
+            "tab": lambda: "\t", "enter": lambda: "\n", "space": lambda: " ",
+            "backslash": lambda: "|" if self.shift_enabled else "\\",
+        }
+        if action in insertions:
+            self.insert_text(insertions[action]())
+        elif action in "_€¥£" and len(action) == 1:
+            self.insert_text(action)
+        elif action == "copy":
+            self.get_clipboard().set(self.text())
+            self.feedback.set_text(f"Copied {self.buffer.get_char_count()} characters.")
+        elif action == "clear":
+            self.buffer.begin_user_action()
+            self.buffer.delete(*self.buffer.get_bounds())
+            self.buffer.end_user_action()
+            self.feedback.set_text("Text cleared. Select Undo to restore it.")
+        elif action in {"undo", "redo"}:
+            getattr(self.buffer, action)()
+        elif action == "select_all":
+            start, end = self.buffer.get_bounds()
+            self.buffer.select_range(end, start)
+        elif action in {"backspace", "delete"}:
+            self.buffer.begin_user_action()
+            if not self.buffer.delete_selection(True, True):
+                start = self.buffer.get_iter_at_mark(self.buffer.get_insert())
+                if action == "backspace":
+                    self.buffer.backspace(start, True, True)
+                else:
+                    end = start.copy()
+                    end.forward_cursor_position()
+                    self.buffer.delete(start, end)
+            self.buffer.end_user_action()
+        elif action in {"left", "right", "up", "down", "home", "end"}:
+            step, count = {
+                "left": (Gtk.MovementStep.VISUAL_POSITIONS, -1),
+                "right": (Gtk.MovementStep.VISUAL_POSITIONS, 1),
+                "up": (Gtk.MovementStep.DISPLAY_LINES, -1),
+                "down": (Gtk.MovementStep.DISPLAY_LINES, 1),
+                "home": (Gtk.MovementStep.BUFFER_ENDS, -1),
+                "end": (Gtk.MovementStep.BUFFER_ENDS, 1),
+            }[action]
+            self.editor.emit("move-cursor", step, count, self.selection_enabled)
+        self.editor.scroll_mark_onscreen(self.buffer.get_insert())
+        self.update_actions()
+
+    def on_changed(self, _buffer: Gtk.TextBuffer) -> None:
+        """
+        Refresh feedback and controls after an onscreen or physical-key edit.
+        """
+        self.feedback.set_text("Text edited. Copy when ready.")
+        self.update_actions()
+
+    def update_actions(self, *_arguments: object) -> None:
+        """
+        Keep action availability and buffer state visible.
+        """
+        for action, button in self.action_buttons.items():
+            button.set_sensitive(self.action_available(action))
+        self.update_keys()
+
+    def install_shortcuts(self) -> None:
+        """
+        Add window shortcuts without interfering with native text editing.
+        """
+        controller = Gtk.ShortcutController()
+        controller.set_scope(Gtk.ShortcutScope.MANAGED)
+        for accelerator, name in (
+            ("<Control><Shift>c", "copy"),
+            ("<Control><Shift>Delete", "clear"),
+            ("<Alt>l", "uuid_lower"), ("<Alt>u", "uuid_upper"),
+            ("<Alt>t", "timestamp"),
+        ):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda _action, _parameter, name=name: self.perform(name))
+            self.add_action(action)
+            controller.add_shortcut(Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string(accelerator),
+                Gtk.NamedAction.new(f"win.{name}"),
+            ))
+        self.add_controller(controller)
+
+
+class JoggingApplication(Gtk.Application):
+    def __init__(self, system_theme: bool = False) -> None:
+        super().__init__(application_id=APPLICATION_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.system_theme = system_theme
+
+    def do_activate(self) -> None:
+        if self.get_active_window() is None:
+            provider = Gtk.CssProvider()
+            provider.load_from_data((BASE_CSS + ("" if self.system_theme else RETRO_CSS)).encode())
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+            JoggingWindow(self)
+        self.get_active_window().present()
+
+
+def main(arguments: Sequence[str] | None = None) -> int:
+    """
+    Parse command-line options and run the application or installation checks.
+    """
+    options = docopt(__doc__, argv=arguments, version=__VERSION__)
+    if options["--check-dependencies"]:
+        print(f"Jogging dependencies are available (GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}).")
+        return 0
+    if options["--desktop-entry"]:
+        try:
+            print(desktop_entry(options["<executable>"]), end="")
+        except ValueError as error:
+            print(f"jogging: {error}", file=sys.stderr)
+            return 2
+        return 0
+    if not Gtk.init_check() or Gdk.Display.get_default() is None:
+        print("jogging: No graphical display is available. Run from a desktop session.", file=sys.stderr)
+        return 1
+    return JoggingApplication(options["--system-theme"]).run([])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
